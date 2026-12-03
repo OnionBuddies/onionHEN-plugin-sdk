@@ -6,6 +6,24 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+static void put_u16(uint8_t *out, uint16_t value) {
+    out[0] = (uint8_t)value;
+    out[1] = (uint8_t)(value >> 8);
+}
+
+static void put_u32(uint8_t *out, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) out[i] = (uint8_t)(value >> (i * 8));
+}
+
+static uint16_t get_u16(const uint8_t *in) {
+    return (uint16_t)in[0] | ((uint16_t)in[1] << 8);
+}
+
+static uint32_t get_u32(const uint8_t *in) {
+    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) |
+           ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
+}
+
 static onion_status transfer(int fd, void *data, size_t size, bool sending) {
     size_t offset = 0;
     while (offset < size) {
@@ -39,10 +57,26 @@ onion_status onion_transport_send_frame(const onion_transport *transport,
     if (!transport || !transport->send || !frame ||
         frame->magic != ONION_PLUGIN_IPC_MAGIC ||
         frame->version != ONION_PLUGIN_IPC_VERSION ||
-        frame->payload_size > ONION_PLUGIN_IPC_MAX_PAYLOAD) {
+        frame->channel != ONION_PLUGIN_IPC_CHANNEL ||
+        frame->payload_size > ONION_PLUGIN_IPC_MAX_PAYLOAD ||
+        (frame->payload_size > 0 && !frame->payload)) {
         return ONION_E_INVALID_ARGUMENT;
     }
-    return transport->send(transport->context, frame, sizeof(*frame));
+    uint8_t header[ONION_PLUGIN_IPC_HEADER_SIZE];
+    uint32_t raw_status = 0;
+    memcpy(&raw_status, &frame->status, sizeof(raw_status));
+    put_u32(header + 0, frame->magic);
+    put_u16(header + 4, frame->version);
+    put_u16(header + 6, frame->channel);
+    put_u32(header + 8, frame->command);
+    put_u32(header + 12, frame->request_id);
+    put_u32(header + 16, raw_status);
+    put_u32(header + 20, frame->payload_size);
+    onion_status result = transport->send(transport->context, header, sizeof(header));
+    if (result != ONION_OK || frame->payload_size == 0) {
+        return result;
+    }
+    return transport->send(transport->context, frame->payload, frame->payload_size);
 }
 
 onion_status onion_transport_recv_frame(const onion_transport *transport,
@@ -50,16 +84,41 @@ onion_status onion_transport_recv_frame(const onion_transport *transport,
     if (!transport || !transport->recv || !frame) {
         return ONION_E_INVALID_ARGUMENT;
     }
-    onion_status result = transport->recv(transport->context, frame, sizeof(*frame));
+    uint8_t header[ONION_PLUGIN_IPC_HEADER_SIZE];
+    onion_status result = transport->recv(transport->context, header, sizeof(header));
     if (result != ONION_OK) {
         return result;
     }
+    frame->magic = get_u32(header + 0);
+    frame->version = get_u16(header + 4);
+    frame->channel = get_u16(header + 6);
+    frame->command = get_u32(header + 8);
+    frame->request_id = get_u32(header + 12);
+    uint32_t raw_status = get_u32(header + 16);
+    memcpy(&frame->status, &raw_status, sizeof(frame->status));
+    frame->payload_size = get_u32(header + 20);
     if (frame->magic != ONION_PLUGIN_IPC_MAGIC ||
         frame->version != ONION_PLUGIN_IPC_VERSION ||
+        frame->channel != ONION_PLUGIN_IPC_CHANNEL ||
         frame->payload_size > ONION_PLUGIN_IPC_MAX_PAYLOAD) {
         return ONION_E_PROTOCOL;
     }
-    return ONION_OK;
+    if (frame->payload_size == 0) {
+        return ONION_OK;
+    }
+    if (!frame->payload || frame->payload_size > frame->payload_capacity) {
+        uint8_t discard[256];
+        uint32_t remaining = frame->payload_size;
+        while (remaining > 0) {
+            size_t chunk = remaining > sizeof(discard) ? sizeof(discard) : remaining;
+            if (transport->recv(transport->context, discard, chunk) != ONION_OK) {
+                return ONION_E_IO;
+            }
+            remaining -= (uint32_t)chunk;
+        }
+        return ONION_E_INVALID_ARGUMENT;
+    }
+    return transport->recv(transport->context, frame->payload, frame->payload_size);
 }
 
 static onion_status socket_send(void *context, const void *data, size_t size) {

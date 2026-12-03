@@ -2,9 +2,11 @@
 
 #include <stdint.h>
 
-#define ONION_PLUGIN_IPC_MAGIC 0x4F504943u /* 'OPIC' */
+#define ONION_PLUGIN_IPC_MAGIC 0x50494E4Fu /* 'ONIP' (LE) */
 #define ONION_PLUGIN_IPC_VERSION 1u
-#define ONION_PLUGIN_IPC_MAX_PAYLOAD 4096u
+#define ONION_PLUGIN_IPC_CHANNEL 2u /* onion::wire::Channel::PluginSession */
+#define ONION_PLUGIN_IPC_HEADER_SIZE 24u
+#define ONION_PLUGIN_IPC_MAX_PAYLOAD (512u * 1024u)
 #define ONION_PLUGIN_IPC_SOCKET_PATH "/system_tmp/onionhen/ipc/plugin_service"
 
 enum onion_plugin_ipc_command {
@@ -17,10 +19,7 @@ enum onion_plugin_ipc_command {
     ONION_PLUGIN_IPC_GET_STATUS = 7,
     ONION_PLUGIN_IPC_STOP = 8,
     ONION_PLUGIN_IPC_EVENT = 9,
-    ONION_PLUGIN_IPC_UI_REGISTER_BEGIN = 10,
-    ONION_PLUGIN_IPC_UI_REGISTER_CHUNK = 11,
-    ONION_PLUGIN_IPC_UI_REGISTER_COMMIT = 12,
-    ONION_PLUGIN_IPC_UI_REGISTER_ABORT = 13,
+    ONION_PLUGIN_IPC_UI_REGISTER = 10,
     ONION_PLUGIN_IPC_UI_UNREGISTER = 14,
     ONION_PLUGIN_IPC_UI_SET_VALUE = 15,
     ONION_PLUGIN_IPC_HELLO = 16
@@ -30,20 +29,15 @@ enum onion_plugin_ipc_command {
 #define ONION_PLUGIN_IPC_HELLO_HEADER_SIZE 12u
 #define ONION_PLUGIN_IPC_UI_EVENT_HEADER_SIZE 36u
 
-typedef struct onion_plugin_ipc_response {
-    int32_t status;
-    uint32_t data_size;
-    uint8_t data[];
-} onion_plugin_ipc_response;
-
-/* Wire format is intentionally fixed-width. Do not put pointers or C++ types here. */
+/* Wire header matches onion::wire::FrameHeader (24 bytes, little-endian). */
 typedef struct onion_plugin_ipc_frame {
     uint32_t magic;
     uint16_t version;
-    uint16_t command;
+    uint16_t channel;
+    uint32_t command;
     uint32_t request_id;
+    int32_t status;
     uint32_t payload_size;
-    uint8_t payload[ONION_PLUGIN_IPC_MAX_PAYLOAD];
+    uint8_t *payload;
+    uint32_t payload_capacity;
 } onion_plugin_ipc_frame;
-
-#define ONION_PLUGIN_IPC_RESPONSE_HEADER_SIZE 8u

@@ -34,7 +34,7 @@ onion_status onion_client_poll_ui_event(onion_client *client,
                                         onion_ui_event_v1 *out_event) {
     if (!client || !out_event) return ONION_E_INVALID_ARGUMENT;
 
-    uint8_t encoded[ONION_PLUGIN_IPC_MAX_PAYLOAD];
+    uint8_t encoded[4096];
     size_t encoded_size = 0;
     onion_status status = onion_client_request(
         client, ONION_PLUGIN_IPC_EVENT, NULL, 0, encoded, sizeof(encoded),
