@@ -20,8 +20,16 @@ typedef struct mock_ui_host {
 } mock_ui_host;
 
 typedef struct mock_transport_state {
-    onion_plugin_ipc_frame request;
-    unsigned chunks;
+    uint8_t tx_buf[ONION_PLUGIN_IPC_HEADER_SIZE + ONION_PLUGIN_IPC_MAX_PAYLOAD];
+    size_t tx_len;
+    uint32_t last_command;
+    uint32_t last_request_id;
+    uint32_t last_payload_size;
+    uint8_t last_payload[65536];
+    uint8_t rx_buf[ONION_PLUGIN_IPC_HEADER_SIZE + 4096];
+    size_t rx_len;
+    size_t rx_off;
+    unsigned ui_registers;
     unsigned hellos;
     int hello_valid;
     int event_mode;
@@ -84,59 +92,88 @@ static size_t write_ui_event(unsigned char *bytes) {
 
 static onion_status transport_send(void *context, const void *data, size_t size) {
     mock_transport_state *state = (mock_transport_state *)context;
-    if (size != sizeof(state->request)) return ONION_E_PROTOCOL;
-    memcpy(&state->request, data, size);
-    if (state->request.command == ONION_PLUGIN_IPC_UI_REGISTER_CHUNK)
-        state->chunks++;
-    if (state->request.command == ONION_PLUGIN_IPC_HELLO) {
-        const unsigned char *payload = state->request.payload;
+    if (state->tx_len + size > sizeof(state->tx_buf)) return ONION_E_PROTOCOL;
+    memcpy(state->tx_buf + state->tx_len, data, size);
+    state->tx_len += size;
+    if (state->tx_len < ONION_PLUGIN_IPC_HEADER_SIZE) return ONION_OK;
+
+    const uint32_t magic = read_u32(state->tx_buf + 0);
+    const uint16_t version = read_u16(state->tx_buf + 4);
+    const uint16_t channel = read_u16(state->tx_buf + 6);
+    const uint32_t command = read_u32(state->tx_buf + 8);
+    const uint32_t request_id = read_u32(state->tx_buf + 12);
+    const uint32_t status = read_u32(state->tx_buf + 16);
+    const uint32_t payload_size = read_u32(state->tx_buf + 20);
+    if (magic != ONION_PLUGIN_IPC_MAGIC ||
+        version != ONION_PLUGIN_IPC_VERSION ||
+        channel != ONION_PLUGIN_IPC_CHANNEL ||
+        request_id == 0 || status != 0 ||
+        payload_size > ONION_PLUGIN_IPC_MAX_PAYLOAD) {
+        return ONION_E_PROTOCOL;
+    }
+    if (state->tx_len < ONION_PLUGIN_IPC_HEADER_SIZE + payload_size) {
+        return ONION_OK;
+    }
+    if (state->tx_len != ONION_PLUGIN_IPC_HEADER_SIZE + payload_size) {
+        return ONION_E_PROTOCOL;
+    }
+
+    state->last_command = command;
+    state->last_request_id = request_id;
+    state->last_payload_size = payload_size;
+    const uint8_t *payload = state->tx_buf + ONION_PLUGIN_IPC_HEADER_SIZE;
+    if (payload_size > 0 && payload_size <= sizeof(state->last_payload)) {
+        memcpy(state->last_payload, payload, payload_size);
+    }
+
+    if (command == ONION_PLUGIN_IPC_UI_REGISTER) {
+        state->ui_registers++;
+    }
+    if (command == ONION_PLUGIN_IPC_HELLO) {
         const uint16_t id_size = read_u16(payload + 8);
         state->hellos++;
         state->hello_valid =
-            state->request.payload_size == ONION_PLUGIN_IPC_HELLO_HEADER_SIZE + 9 &&
+            payload_size == ONION_PLUGIN_IPC_HELLO_HEADER_SIZE + 9 &&
             read_u32(payload) == ONION_PLUGIN_ABI_VERSION &&
             read_u32(payload + 4) == (ONION_PLUGIN_CAP_IPC | ONION_PLUGIN_CAP_UI) &&
             id_size == 9 && read_u16(payload + 10) == 0 &&
             memcmp(payload + ONION_PLUGIN_IPC_HELLO_HEADER_SIZE,
                    "TEST00001", id_size) == 0;
     }
+
+    /* Prepare the response frame in rx_buf. */
+    state->tx_len = 0;
+    state->rx_off = 0;
+    uint32_t resp_status = 0;
+    uint32_t resp_size = 0;
+    uint8_t *resp_payload = state->rx_buf + ONION_PLUGIN_IPC_HEADER_SIZE;
+    if (command == ONION_PLUGIN_IPC_EVENT) {
+        if (state->event_mode == 1) {
+            resp_status = (uint32_t)ONION_E_NOT_FOUND;
+        } else {
+            resp_size = (uint32_t)write_ui_event(resp_payload);
+            if (state->event_mode == 2) resp_payload[0] = 0;
+        }
+    } else if (command == ONION_PLUGIN_IPC_UI_REGISTER) {
+        write_u64(resp_payload, 99);
+        resp_size = 8;
+    }
+    write_u32(state->rx_buf + 0, ONION_PLUGIN_IPC_MAGIC);
+    write_u16(state->rx_buf + 4, ONION_PLUGIN_IPC_VERSION);
+    write_u16(state->rx_buf + 6, ONION_PLUGIN_IPC_CHANNEL);
+    write_u32(state->rx_buf + 8, ONION_PLUGIN_IPC_RESPONSE);
+    write_u32(state->rx_buf + 12, state->last_request_id);
+    write_u32(state->rx_buf + 16, resp_status);
+    write_u32(state->rx_buf + 20, resp_size);
+    state->rx_len = ONION_PLUGIN_IPC_HEADER_SIZE + resp_size;
     return ONION_OK;
 }
 
 static onion_status transport_recv(void *context, void *data, size_t size) {
     mock_transport_state *state = (mock_transport_state *)context;
-    if (size != sizeof(onion_plugin_ipc_frame)) return ONION_E_PROTOCOL;
-    onion_plugin_ipc_frame *response = (onion_plugin_ipc_frame *)data;
-    memset(response, 0, sizeof(*response));
-    response->magic = ONION_PLUGIN_IPC_MAGIC;
-    response->version = ONION_PLUGIN_IPC_VERSION;
-    response->command = ONION_PLUGIN_IPC_RESPONSE;
-    response->request_id = state->request.request_id;
-    write_u32(response->payload, 0);
-    if (state->request.command == ONION_PLUGIN_IPC_EVENT) {
-        if (state->event_mode == 1) {
-            write_u32(response->payload, (uint32_t)ONION_E_NOT_FOUND);
-            write_u32(response->payload + 4, 0);
-            response->payload_size = 8;
-        } else {
-            const size_t event_size = write_ui_event(response->payload + 8);
-            if (state->event_mode == 2)
-                response->payload[8] = 0;
-            write_u32(response->payload + 4, (uint32_t)event_size);
-            response->payload_size = (uint32_t)(8 + event_size);
-        }
-    } else if (state->request.command == ONION_PLUGIN_IPC_UI_REGISTER_BEGIN) {
-        write_u32(response->payload + 4, 4);
-        write_u32(response->payload + 8, 7);
-        response->payload_size = 12;
-    } else if (state->request.command == ONION_PLUGIN_IPC_UI_REGISTER_COMMIT) {
-        write_u32(response->payload + 4, 8);
-        write_u64(response->payload + 8, 99);
-        response->payload_size = 16;
-    } else {
-        write_u32(response->payload + 4, 0);
-        response->payload_size = 8;
-    }
+    if (state->rx_off + size > state->rx_len) return ONION_E_IO;
+    memcpy(data, state->rx_buf + state->rx_off, size);
+    state->rx_off += size;
     return ONION_OK;
 }
 
@@ -373,8 +410,9 @@ int main(void) {
                "keep connection identity immutable")) return 1;
     onion_ui_handle client_handle = 0;
     if (!check(onion_ui_register(&client_services, document, &client_handle) == ONION_OK &&
-               client_handle == 99 && transport_state.chunks > 1,
-               "chunked UI registration")) return 1;
+               client_handle == 99 && transport_state.ui_registers == 1 &&
+               transport_state.last_payload_size > 4096,
+               "single-frame large UI registration")) return 1;
     if (!check(onion_ui_set_value(&client_services, client_handle, "enabled",
                                   ONION_UI_VALUE_BOOL, "false") == ONION_OK &&
                onion_ui_unregister(&client_services, client_handle) == ONION_OK,

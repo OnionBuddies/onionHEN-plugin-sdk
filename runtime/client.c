@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void put_u16(uint8_t *out, uint16_t value) {
@@ -28,20 +29,30 @@ static int plugin_id_valid(const char *id) {
 
 static onion_status client_request_unlocked(
     onion_client *client, uint16_t command, const void *payload,
-    size_t payload_size, onion_plugin_ipc_frame *response) {
+    size_t payload_size, uint8_t *out_buffer, uint32_t out_capacity,
+    onion_plugin_ipc_frame *response) {
     onion_plugin_ipc_frame request;
     memset(&request, 0, sizeof(request));
     request.magic = ONION_PLUGIN_IPC_MAGIC;
     request.version = ONION_PLUGIN_IPC_VERSION;
+    request.channel = ONION_PLUGIN_IPC_CHANNEL;
     request.command = command;
-    request.payload_size = (uint32_t)payload_size;
-    if (payload_size) memcpy(request.payload, payload, payload_size);
+    if (client->next_request_id == 0) client->next_request_id = 1;
     request.request_id = client->next_request_id++;
+    request.status = 0;
+    request.payload_size = (uint32_t)payload_size;
+    request.payload = (uint8_t *)payload;
+    request.payload_capacity = (uint32_t)payload_size;
+
+    memset(response, 0, sizeof(*response));
+    response->payload = out_buffer;
+    response->payload_capacity = out_capacity;
+
     onion_status result = onion_transport_send_frame(client->transport, &request);
     if (result == ONION_OK) result = onion_transport_recv_frame(client->transport, response);
     if (result != ONION_OK) return result;
     if (response->command != ONION_PLUGIN_IPC_RESPONSE ||
-        response->request_id != request.request_id || response->payload_size < 8) {
+        response->request_id != request.request_id) {
         return ONION_E_PROTOCOL;
     }
     return ONION_OK;
@@ -49,105 +60,109 @@ static onion_status client_request_unlocked(
 
 static onion_status client_request(onion_client *client, uint16_t command,
                                    const void *payload, size_t payload_size,
+                                   uint8_t *out_buffer, uint32_t out_capacity,
                                    onion_plugin_ipc_frame *response) {
     if (!client || !client->initialized || !client->transport || !response ||
-        payload_size > ONION_PLUGIN_IPC_MAX_PAYLOAD) return ONION_E_NOT_INITIALIZED;
+        payload_size > ONION_PLUGIN_IPC_MAX_PAYLOAD ||
+        (payload_size > 0 && !payload)) return ONION_E_NOT_INITIALIZED;
     pthread_mutex_lock(&client->mutex);
     onion_status result = client_request_unlocked(
-        client, command, payload, payload_size, response);
+        client, command, payload, payload_size, out_buffer, out_capacity,
+        response);
     pthread_mutex_unlock(&client->mutex);
     return result;
-}
-
-static onion_status response_status(const onion_plugin_ipc_frame *response,
-                                    const uint8_t **data, size_t *size) {
-    if (!response || !data || !size || response->payload_size < 8) return ONION_E_PROTOCOL;
-    int32_t status;
-    uint32_t data_size;
-    memcpy(&status, response->payload, sizeof(status));
-    memcpy(&data_size, response->payload + 4, sizeof(data_size));
-    if ((size_t)data_size > response->payload_size - 8) return ONION_E_PROTOCOL;
-    *data = response->payload + 8;
-    *size = data_size;
-    return (onion_status)status;
 }
 
 onion_status onion_client_request(onion_client *client, uint16_t command,
                                   const void *payload, size_t payload_size,
                                   void *out_data, size_t out_capacity,
                                   size_t *out_size) {
+    if (out_capacity > ONION_PLUGIN_IPC_MAX_PAYLOAD ||
+        (out_capacity != 0 && !out_data)) {
+        return ONION_E_INVALID_ARGUMENT;
+    }
+    uint8_t stack_buf[4096];
+    uint8_t *recv_buf = stack_buf;
+    uint32_t recv_cap = (uint32_t)sizeof(stack_buf);
+    if (out_capacity > sizeof(stack_buf)) {
+        recv_buf = (uint8_t *)out_data;
+        recv_cap = (uint32_t)out_capacity;
+    }
     onion_plugin_ipc_frame response;
     onion_status result = client_request(client, command, payload, payload_size,
-                                         &response);
+                                         recv_buf, recv_cap, &response);
     if (result != ONION_OK) return result;
-    const uint8_t *data = NULL;
-    size_t size = 0;
-    result = response_status(&response, &data, &size);
-    if (result != ONION_OK) return result;
-    if (size > out_capacity || (size != 0 && !out_data)) return ONION_E_INVALID_ARGUMENT;
-    if (size) memcpy(out_data, data, size);
-    if (out_size) *out_size = size;
+    if ((onion_status)response.status != ONION_OK) {
+        return (onion_status)response.status;
+    }
+    if (response.payload_size > out_capacity) return ONION_E_INVALID_ARGUMENT;
+    if (response.payload_size > 0 && recv_buf != out_data) {
+        memcpy(out_data, recv_buf, response.payload_size);
+    }
+    if (out_size) *out_size = response.payload_size;
     return ONION_OK;
 }
 
 static onion_status service_log(void *context, onion_log_level level, const char *message) {
     uint32_t level_value = (uint32_t)level;
     size_t length = message ? strlen(message) : 0;
-    if (length + sizeof(level_value) > ONION_PLUGIN_IPC_MAX_PAYLOAD) return ONION_E_INVALID_ARGUMENT;
-    uint8_t payload[ONION_PLUGIN_IPC_MAX_PAYLOAD];
-    memcpy(payload, &level_value, sizeof(level_value));
-    if (length) memcpy(payload + sizeof(level_value), message, length);
-    onion_plugin_ipc_frame response;
-    onion_status result = client_request((onion_client *)context, ONION_PLUGIN_IPC_LOG,
-                                         payload, sizeof(level_value) + length, &response);
-    if (result != ONION_OK) return result;
-    const uint8_t *data; size_t size;
-    return response_status(&response, &data, &size);
+    if (length + 4u > ONION_PLUGIN_IPC_MAX_PAYLOAD) return ONION_E_INVALID_ARGUMENT;
+    uint8_t stack_payload[4096];
+    uint8_t *payload = stack_payload;
+    if (4u + length > sizeof(stack_payload)) {
+        payload = (uint8_t *)malloc(4u + length);
+        if (!payload) return ONION_E_NO_MEMORY;
+    }
+    put_u32(payload, level_value);
+    if (length) memcpy(payload + 4u, message, length);
+    onion_status result = onion_client_request(
+        (onion_client *)context, ONION_PLUGIN_IPC_LOG,
+        payload, 4u + length, NULL, 0, NULL);
+    if (payload != stack_payload) free(payload);
+    return result;
 }
 
 static onion_status service_notify(void *context, const char *message) {
-    onion_plugin_ipc_frame response;
     size_t length = message ? strlen(message) : 0;
-    if (!message || length >= ONION_PLUGIN_IPC_MAX_PAYLOAD) return ONION_E_INVALID_ARGUMENT;
-    onion_status result = client_request((onion_client *)context, ONION_PLUGIN_IPC_NOTIFY,
-                                         message, length, &response);
-    if (result != ONION_OK) return result;
-    const uint8_t *data; size_t size;
-    return response_status(&response, &data, &size);
+    if (!message || length == 0 || length >= ONION_PLUGIN_IPC_MAX_PAYLOAD) {
+        return ONION_E_INVALID_ARGUMENT;
+    }
+    return onion_client_request((onion_client *)context, ONION_PLUGIN_IPC_NOTIFY,
+                                message, length, NULL, 0, NULL);
 }
 
 static onion_status service_config_get(void *context, const char *key,
                                        char *value, size_t value_size) {
-    onion_plugin_ipc_frame response;
     if (!key || !value || value_size == 0) return ONION_E_INVALID_ARGUMENT;
     size_t key_size = strlen(key) + 1;
     if (key_size > ONION_PLUGIN_IPC_MAX_PAYLOAD) return ONION_E_INVALID_ARGUMENT;
-    onion_status result = client_request((onion_client *)context, ONION_PLUGIN_IPC_CONFIG_GET,
-                                         key, key_size, &response);
+    size_t size = 0;
+    onion_status result = onion_client_request(
+        (onion_client *)context, ONION_PLUGIN_IPC_CONFIG_GET,
+        key, key_size, value, value_size - 1, &size);
     if (result != ONION_OK) return result;
-    const uint8_t *data; size_t size;
-    result = response_status(&response, &data, &size);
-    if (result != ONION_OK) return result;
-    if (size >= value_size) return ONION_E_INVALID_ARGUMENT;
-    memcpy(value, data, size);
     value[size] = '\0';
     return ONION_OK;
 }
 
 static onion_status service_config_set(void *context, const char *key, const char *value) {
-    onion_plugin_ipc_frame response;
     if (!key || !value) return ONION_E_INVALID_ARGUMENT;
     size_t key_size = strlen(key) + 1;
     size_t value_size = strlen(value) + 1;
     if (key_size + value_size > ONION_PLUGIN_IPC_MAX_PAYLOAD) return ONION_E_INVALID_ARGUMENT;
-    uint8_t payload[ONION_PLUGIN_IPC_MAX_PAYLOAD];
+    uint8_t stack_payload[4096];
+    uint8_t *payload = stack_payload;
+    if (key_size + value_size > sizeof(stack_payload)) {
+        payload = (uint8_t *)malloc(key_size + value_size);
+        if (!payload) return ONION_E_NO_MEMORY;
+    }
     memcpy(payload, key, key_size);
     memcpy(payload + key_size, value, value_size);
-    onion_status result = client_request((onion_client *)context, ONION_PLUGIN_IPC_CONFIG_SET,
-                                         payload, key_size + value_size, &response);
-    if (result != ONION_OK) return result;
-    const uint8_t *data; size_t size;
-    return response_status(&response, &data, &size);
+    onion_status result = onion_client_request(
+        (onion_client *)context, ONION_PLUGIN_IPC_CONFIG_SET,
+        payload, key_size + value_size, NULL, 0, NULL);
+    if (payload != stack_payload) free(payload);
+    return result;
 }
 
 static onion_status service_query_interface(void *context, const char *name,
@@ -212,11 +227,9 @@ onion_status onion_client_open_session(
     }
     onion_status result = client_request_unlocked(
         client, ONION_PLUGIN_IPC_HELLO, payload,
-        ONION_PLUGIN_IPC_HELLO_HEADER_SIZE + id_size, &response);
+        ONION_PLUGIN_IPC_HELLO_HEADER_SIZE + id_size, NULL, 0, &response);
     if (result == ONION_OK) {
-        const uint8_t *data = NULL;
-        size_t size = 0;
-        result = response_status(&response, &data, &size);
+        result = (onion_status)response.status;
     }
     if (result == ONION_OK) {
         client->session_capabilities = descriptor->capabilities;
@@ -251,9 +264,6 @@ onion_status onion_client_make_services(onion_client *client,
 }
 
 onion_status onion_client_ping(onion_client *client) {
-    onion_plugin_ipc_frame response;
-    onion_status result = client_request(client, ONION_PLUGIN_IPC_PING, NULL, 0, &response);
-    if (result != ONION_OK) return result;
-    const uint8_t *data; size_t size;
-    return response_status(&response, &data, &size);
+    return onion_client_request(client, ONION_PLUGIN_IPC_PING, NULL, 0,
+                                NULL, 0, NULL);
 }

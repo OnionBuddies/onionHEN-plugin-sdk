@@ -23,7 +23,6 @@ enum onion_plugin_capability {
 
 enum onion_plugin_flags {
     ONION_PLUGIN_FLAG_NONE = 0,
-    ONION_PLUGIN_FLAG_AUTO_START = 1u << 0,
     ONION_PLUGIN_FLAG_LONG_RUNNING = 1u << 1,
     ONION_PLUGIN_FLAG_STOP_SUPPORTED = 1u << 2
 };
